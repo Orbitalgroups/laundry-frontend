@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="See how Laundora’s customer, rider, laundry and back-office apps work together.">
+  <title>How Laundora works</title>
+  <link rel="stylesheet" href="/landing.css">
+  <script src="/journey-replay.js" defer></script>
+</head>
+<body>
+  <main class="land-page journey-guide">
+    <header class="journey-intro">
+      <a href="/" class="land-brandline"><img src="/assets/laundora-logo.png" width="27" height="30" alt=""> Laundora</a>
+      <h1>One order. Four apps.</h1>
+      <p>Follow an example order for three shirts and two pairs of trousers. Each step shows what one person does, what the others see, and who has the garments.</p>
+      <nav aria-label="Journey stages">
+        <a href="#booking">Book</a><a href="#pickup">Collect</a><a href="#laundry">Clean</a>
+        <a href="#return">Return</a><a href="#receipt">Close</a>
+      </nav>
+    </header>
+
+    <section class="journey-step" id="journey-replay">
+      <header><h2>Replay a sample order</h2><p>This replay uses a practice order and clock. It leaves live orders and assignments alone.</p></header>
+      <p id="replay-status" role="status"></p>
+      <dl id="replay-roles"></dl>
+      <div class="journey-replay-actions">
+        <button type="button" id="replay-next">Next handover</button>
+        <button type="button" id="replay-clock">Advance practice clock</button>
+        <button type="button" id="replay-reset">Reset replay</button>
+      </div>
+    </section>
+    <section class="journey-step" id="booking">
+      <header><h2>Book and accept</h2><p>Garments with the customer</p></header>
+      <dl>
+        <div><dt>Customer</dt><dd>Chooses a laundry, selects wash and iron, and books pickup. The order shows <strong>Order placed</strong>.</dd></div>
+        <div><dt>Rider</dt><dd>The pickup appears in the eligible riders’ job lists once the shop accepts.</dd></div>
+        <div><dt>Laundry</dt><dd>Reviews the new order and accepts it. That opens the pickup job.</dd></div>
+        <div><dt>Back office</dt><dd>Sees the booking, the shop’s decision, and the pickup job in Dispatch.</dd></div>
+      </dl>
+    </section>
+    <section class="journey-step" id="pickup">
+      <header><h2>Collect from the customer</h2><p>Custody moves from the customer to the pickup rider</p></header>
+      <dl>
+        <div><dt>Customer</dt><dd>Sees the assignment and shares the pickup code at the door.</dd></div>
+        <div><dt>Rider</dt><dd>Claims the job, confirms arrival, and enters the customer’s code to record collection.</dd></div>
+        <div><dt>Laundry</dt><dd>Sees <strong>Picked up</strong> and prepares to receive the garments.</dd></div>
+        <div><dt>Back office</dt><dd>Sees who claimed the job, the deadline, and the recorded pickup.</dd></div>
+      </dl>
+    </section>
+    <section class="journey-step" id="laundry">
+      <header><h2>Receive and clean</h2><p>Custody moves from the pickup rider to the laundry</p></header>
+      <dl>
+        <div><dt>Customer</dt><dd>Sees the order reach the laundry, move into processing, and become ready for return.</dd></div>
+        <div><dt>Rider</dt><dd>Enters the laundry’s receiving PIN. Verified drop-off closes the pickup leg.</dd></div>
+        <div><dt>Laundry</dt><dd>Provides the receiving PIN, confirms quantities, and marks the order ready after cleaning. That opens a separate return job.</dd></div>
+        <div><dt>Back office</dt><dd>Can trace drop-off, intake, and when the return job opened.</dd></div>
+      </dl>
+    </section>
+    <section class="journey-step" id="return">
+      <header><h2>Return the garments</h2><p>Custody moves from the laundry to the return rider, then to the customer</p></header>
+      <dl>
+        <div><dt>Customer</dt><dd>Sees <strong>Out for delivery</strong> after collection and shares the delivery code at handover.</dd></div>
+        <div><dt>Rider</dt><dd>Claims the return job, enters the laundry’s collection PIN, and verifies the delivery PIN with the customer.</dd></div>
+        <div><dt>Laundry</dt><dd>Shares the collection PIN when handing the garments to the assigned rider and sees the collection time.</dd></div>
+        <div><dt>Back office</dt><dd>Tracks the return leg and verifies the delivery milestone in the order history.</dd></div>
+      </dl>
+    </section>
+    <section class="journey-step" id="receipt">
+      <header><h2>Confirm receipt and settle</h2><p>Garments with the customer</p></header>
+      <dl>
+        <div><dt>Customer</dt><dd>Checks the garments, then confirms receipt or reports an issue.</dd></div>
+        <div><dt>Rider</dt><dd>Sees the leg as complete and the earnings credit once the order settles.</dd></div>
+        <div><dt>Laundry</dt><dd>Sees the completed order and its settlement entry.</dd></div>
+        <div><dt>Back office</dt><dd>Reviews settlement and simulated payouts, or resolves a dispute before settlement.</dd></div>
+      </dl>
+    </section>
+    <section class="journey-step">
+      <header><h2>When a handover is delayed</h2></header>
+      <p>The assigned rider sees an arrival deadline and a separate handover deadline. If either expires before collection, the job reopens for another eligible rider. The customer sees a delay update and Back Office sees the timeout record. After custody has changed, the rider can report a problem to Back Office while keeping the garments in their care.</p>
+    </section>
+    <nav aria-label="Open a Laundora workspace">
+      <a href="/mobile-customer/index.html">Customer app</a>
+      <a href="/mobile-rider/index.html">Rider app</a>
+      <a href="/business">Laundry portal</a>
+      <a href="/admin">Back office</a>
+    </nav>
+  </main>
+</body>
+</html>

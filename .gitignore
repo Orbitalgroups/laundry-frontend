@@ -1,0 +1,12 @@
+/dist/
+/.netlify/
+/.flutter-sdk/
+**/.dart_tool/
+**/build/
+**/.idea/
+**/.gradle/
+**/.flutter-plugins-dependencies
+**/local.properties
+**/*.iml
+**/Pods/
+**/ephemeral/

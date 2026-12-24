@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Orbitals laundry marketplace partner and operations workspace">
+  <title>Orbitals · Partner workspace</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/console.js" type="module"></script>
+</head>
+<body>
+  <template id="office-brand-template">
+    <a class="office-brand-banner" href="/" aria-label="Laundora home">
+      <img src="/assets/laundora-logo.png" alt="" width="36" height="40">
+      <span><strong>Laundora</strong><small>Back Office</small></span>
+    </a>
+  </template>
+  <section class="entry" id="entry" aria-labelledby="entry-title">
+    <div class="entry-card">
+      <a class="entry-brand" href="/" aria-label="Orbitals home">
+        <span class="entry-symbol" aria-hidden="true"></span>
+        <span>Orbitals</span>
+      </a>
+      <h1 id="entry-title">Welcome back</h1>
+      <div id="signup-setup" hidden>
+        <p>Your shop, step by step. Complete each item at your pace.</p>
+        <ol aria-label="Laundry partner setup">
+          <li aria-current="step">Create account</li><li>Shop details</li><li>Garment prices</li>
+          <li>Service area &amp; hours</li><li>Preview storefront</li><li>Approval review</li>
+        </ol>
+        <p class="signup-note">After creating your account, finish your shop details and prices, then preview your storefront. A Laundora operator reviews it before customers can book.</p>
+        <p class="partner-kicker">Step 1 of 6 · Create account</p>
+      </div>
+      <form id="entry-form"></form>
+      <p id="entry-feedback" role="status" hidden></p>
+      <nav id="entry-links" aria-label="Account options"></nav>
+    </div>
+  </section>
+  <div class="layout" id="workspace" hidden>
+    <aside>
+      <a class="workspace-brand" href="/" aria-label="Orbitals home"><span class="entry-symbol" aria-hidden="true"></span><span>Orbitals</span></a>
+      <div id="laundry-identity" hidden></div>
+      <nav aria-label="Workspace sections" id="nav"></nav>
+      <button type="button" id="sign-out">Sign out</button>
+    </aside>
+    <main>
+      <div class="workspace-page">
+        <div id="office-brand"></div>
+        <header id="header"></header>
+        <p id="feedback" role="status" hidden></p>
+        <div id="content"></div>
+      </div>
+    </main>
+  </div>
+  <dialog id="prompt">
+    <form id="prompt-form">
+      <h2 id="prompt-title"></h2>
+      <div id="prompt-fields"></div>
+      <footer><button type="button" id="dismiss" class="secondary">Cancel</button><button>Confirm</button></footer>
+    </form>
+  </dialog>
+  <dialog id="service-editor" aria-labelledby="service-editor-title">
+    <form>
+      <div class="order-head">
+        <h2 id="service-editor-title">Add service</h2>
+        <button type="button" class="secondary" aria-label="Close" onclick="this.closest('dialog').close()">×</button>
+      </div>
+      <div class="service-fields">
+        <label class="field service-wide">Item name *<input name="name" maxlength="80" required></label>
+        <label class="field">Service type *<input name="serviceType" maxlength="60" required></label>
+        <label class="field">Unit *<input name="unit" maxlength="30" placeholder="shirt, pair, kg, load" required></label>
+        <label class="field"><span class="service-currency">Price per unit *</span><input name="price" type="number" min="0.50" max="10000" step="0.01" required></label>
+      </div>
+      <p class="muted">New prices apply to bookings made after you save.</p>
+      <p role="status"></p>
+      <button type="submit">Save service</button>
+    </form>
+  </dialog>
+</body>
+</html>
