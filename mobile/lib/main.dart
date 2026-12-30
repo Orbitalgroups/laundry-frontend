@@ -169,9 +169,22 @@ class _WorkspaceState extends State<Workspace> {
   bool registering = false;
   bool authPasswordVisible = false;
   final identifier = TextEditingController();
-  final signupUsername = TextEditingController();
   final password = TextEditingController();
-  final displayName = TextEditingController();
+  final firstName = TextEditingController();
+  final lastName = TextEditingController();
+  final phone = TextEditingController();
+  final pickupStreet = TextEditingController();
+  final pickupUnit = TextEditingController();
+  final pickupCity = TextEditingController();
+  final pickupState = TextEditingController();
+  final pickupZip = TextEditingController();
+  final confirmPassword = TextEditingController();
+  Timer? laundrySearchTimer;
+  Json? laundryPage;
+  bool usePaginatedDiscovery = false;
+  bool loadingLaundries = false;
+  String? laundrySearchError;
+  int laundrySearchRevision = 0;
   final authForm = GlobalKey<FormState>();
 
   String get role => (workspace['profile'] as Json?)?['role'] ?? '';
@@ -394,8 +407,27 @@ class _WorkspaceState extends State<Workspace> {
       }
       token = session['token'] as String;
       password.clear();
+      confirmPassword.clear();
+      if (path == 'auth/register') {
+        for (final field in [
+          firstName,
+          lastName,
+          phone,
+          pickupStreet,
+          pickupUnit,
+          pickupCity,
+          pickupState,
+          pickupZip,
+        ]) {
+          field.clear();
+        }
+      }
       await refresh();
       if (!mounted) return;
+      if (role == 'customer' && path != 'demo-session') {
+        setState(() => usePaginatedDiscovery = true);
+        unawaited(loadLaundryPage());
+      }
       final reference = Uri.base.queryParameters['order'];
       final linked = rows(
         workspace,
@@ -443,9 +475,21 @@ class _WorkspaceState extends State<Workspace> {
     lifecycle.dispose();
     client.close();
     identifier.dispose();
-    signupUsername.dispose();
     password.dispose();
-    displayName.dispose();
+    laundrySearchTimer?.cancel();
+    for (final field in [
+      firstName,
+      lastName,
+      phone,
+      pickupStreet,
+      pickupUnit,
+      pickupCity,
+      pickupState,
+      pickupZip,
+      confirmPassword,
+    ]) {
+      field.dispose();
+    }
     super.dispose();
   }
 
@@ -644,6 +688,95 @@ class _WorkspaceState extends State<Workspace> {
     ),
   );
 
+  void scheduleLaundrySearch() {
+    if (!usePaginatedDiscovery) return;
+    laundrySearchTimer?.cancel();
+    laundrySearchRevision++;
+    setState(() {
+      loadingLaundries = true;
+      laundrySearchError = null;
+    });
+    laundrySearchTimer = Timer(
+      const Duration(milliseconds: 300),
+      loadLaundryPage,
+    );
+  }
+
+  Future<void> loadLaundryPage({int page = 0}) async {
+    if (!mounted || token == null || !usePaginatedDiscovery) return;
+    final currentToken = token;
+    final currentSearch = ++laundrySearchRevision;
+    setState(() {
+      loadingLaundries = true;
+      laundrySearchError = null;
+    });
+    final params = Uri(
+      queryParameters: {
+        'page': '$page',
+        'size': '20',
+        'q': query.trim(),
+        if (serviceFilter != null) 'service': serviceFilter!,
+        if (allShopLocations) ...{'state': '', 'area': '', 'zip': ''},
+      },
+    ).query;
+    try {
+      var result = await request('laundries?$params');
+      // The existing Dallas pilot predates editable location profiles.
+      final legacyArea = workspace['discoveryArea'] as String?;
+      final hasSavedLocation =
+          (result['location'] as Json?)?.values.any(
+            (value) => value is String && value.isNotEmpty,
+          ) ??
+          false;
+      if (!allShopLocations && !hasSavedLocation && legacyArea != null) {
+        result = await request(
+          'laundries?$params&area=${Uri.encodeQueryComponent(legacyArea)}',
+        );
+      }
+      if (mounted &&
+          currentToken == token &&
+          currentSearch == laundrySearchRevision) {
+        setState(() {
+          laundryPage = result;
+          loadingLaundries = false;
+        });
+      }
+    } on ApiRequestException catch (error) {
+      if (mounted &&
+          currentToken == token &&
+          currentSearch == laundrySearchRevision) {
+        setState(() {
+          if (error.status == 404)
+            usePaginatedDiscovery = false;
+          else
+            laundrySearchError = error.message;
+          loadingLaundries = false;
+        });
+      }
+    } catch (error) {
+      if (mounted &&
+          currentToken == token &&
+          currentSearch == laundrySearchRevision) {
+        setState(() {
+          laundrySearchError = error.toString();
+          loadingLaundries = false;
+        });
+      }
+    }
+  }
+
+  void changeService(String? service) {
+    setState(() => serviceFilter = service);
+    scheduleLaundrySearch();
+  }
+
+  Iterable<Json> get discoveryShops => usePaginatedDiscovery
+      ? rows(laundryPage ?? {}, 'laundries')
+      : rows(
+          workspace,
+          'shops',
+        ).where((shop) => shop['paused'] != true && matches(shop));
+
   bool matches(Json shop) {
     final area = workspace['discoveryArea'];
     if (!allShopLocations && area != null && shop['district'] != area) {
@@ -676,113 +809,171 @@ class _WorkspaceState extends State<Workspace> {
     return terms.split(' ').every(searchable.contains);
   }
 
-  List<Widget> discover() => [
-    WorkspaceBanner(
-      title: 'Find a laundry',
-      subtitle: workspace['discoveryCity'] != null && !allShopLocations
-          ? "Showing laundries in ${workspace['discoveryCity']}."
-          : 'Choose a local laundry and book pickup and return delivery.',
-      icon: Icons.local_laundry_service_outlined,
-    ),
-    if (workspace['discoveryCity'] != null)
-      FilterChip(
-        label: Text(workspace['discoveryCity'] as String),
-        selected: !allShopLocations,
-        onSelected: (selected) => setState(() {
-          allShopLocations = !selected;
-          serviceFilter = null;
-        }),
+  List<Widget> discover() {
+    final location = laundryPage?['location'] as Json?;
+    final area = location?['area'] as String? ?? '';
+    final zip = location?['zip'] as String? ?? '';
+    final state = location?['state'] as String? ?? '';
+    final locationLabel = [
+      area,
+      state,
+      zip,
+    ].where((part) => part.isNotEmpty).join(' · ');
+    return [
+      WorkspaceBanner(
+        title: 'Find a laundry',
+        subtitle: workspace['discoveryCity'] != null && !allShopLocations
+            ? "Showing laundries in ${workspace['discoveryCity']}."
+            : 'Choose a local laundry and book pickup and return delivery.',
+        icon: Icons.local_laundry_service_outlined,
       ),
-    const SizedBox(height: 14),
-    if (rows(workspace, 'orders').any(isActiveOrder))
-      ListTile(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        tileColor: butter,
-        leading: const Icon(Icons.schedule),
-        title: Text(
-          '${rows(workspace, 'orders').where(isActiveOrder).length} active orders',
-        ),
-        subtitle: const Text('Check your laundry’s progress'),
-        trailing: const Icon(Icons.chevron_right),
-        onTap: () => setState(() => tab = 1),
-      ),
-    const SizedBox(height: 12),
-    TextField(
-      key: const ValueKey('laundry-search'),
-      decoration: const InputDecoration(
-        prefixIcon: Icon(Icons.search),
-        labelText: 'Search by name, address, or postal code',
-      ),
-      onChanged: (value) => setState(() => query = value),
-    ),
-    const SizedBox(height: 12),
-    SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: ChoiceChip(
-              label: const Text('All services'),
-              selected: serviceFilter == null,
-              onSelected: (_) => setState(() => serviceFilter = null),
-            ),
+      if (locationLabel.isNotEmpty ||
+          allShopLocations ||
+          workspace['discoveryCity'] != null)
+        FilterChip(
+          label: Text(
+            allShopLocations
+                ? 'All locations'
+                : locationLabel.isNotEmpty
+                ? locationLabel
+                : workspace['discoveryCity'] as String,
           ),
-          for (final name in {
-            for (final shop in rows(workspace, 'shops'))
-              if (shop['paused'] != true &&
-                  (allShopLocations ||
-                      workspace['discoveryArea'] == null ||
-                      shop['district'] == workspace['discoveryArea']))
-                for (final service in rows(shop, 'services'))
-                  service['name'] as String,
-          })
+          selected: !allShopLocations,
+          onSelected: (selected) {
+            setState(() {
+              allShopLocations = !selected;
+              serviceFilter = null;
+            });
+            scheduleLaundrySearch();
+          },
+        ),
+      const SizedBox(height: 14),
+      if (rows(workspace, 'orders').any(isActiveOrder))
+        ListTile(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+          ),
+          tileColor: butter,
+          leading: const Icon(Icons.schedule),
+          title: Text(
+            '${rows(workspace, 'orders').where(isActiveOrder).length} active orders',
+          ),
+          subtitle: const Text('Check your laundry’s progress'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => setState(() => tab = 1),
+        ),
+      const SizedBox(height: 12),
+      TextField(
+        key: const ValueKey('laundry-search'),
+        decoration: const InputDecoration(
+          prefixIcon: Icon(Icons.search),
+          labelText: 'Search by name, address, or postal code',
+        ),
+        onChanged: (value) {
+          setState(() => query = value);
+          scheduleLaundrySearch();
+        },
+      ),
+      const SizedBox(height: 12),
+      SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
             Padding(
               padding: const EdgeInsets.only(right: 8),
               child: ChoiceChip(
-                label: Text(name),
-                selected: serviceFilter == name,
-                onSelected: (selected) =>
-                    setState(() => serviceFilter = selected ? name : null),
+                label: const Text('All services'),
+                selected: serviceFilter == null,
+                onSelected: (_) => changeService(null),
               ),
             ),
-        ],
+            for (final name in {
+              for (final shop in rows(workspace, 'shops'))
+                if (shop['paused'] != true &&
+                    (allShopLocations ||
+                        workspace['discoveryArea'] == null ||
+                        shop['district'] == workspace['discoveryArea']))
+                  for (final service in rows(shop, 'services'))
+                    service['name'] as String,
+            })
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: ChoiceChip(
+                  label: Text(name),
+                  selected: serviceFilter == name,
+                  onSelected: (selected) =>
+                      setState(() => serviceFilter = selected ? name : null),
+                ),
+              ),
+          ],
+        ),
       ),
-    ),
-    const SizedBox(height: 12),
-    if (!rows(
-      workspace,
-      'shops',
-    ).any((shop) => shop['paused'] != true && matches(shop)))
-      const Text('No matching laundries.'),
-    for (final shop in rows(workspace, 'shops'))
-      if (shop['paused'] != true && matches(shop))
-        panel(shop['name'], [
-          Text(
-            [
-              shop['address'],
-              shop['district'],
-            ].whereType<String>().where((part) => part.isNotEmpty).join(' · '),
-          ),
-          if (shop['rating'] != null)
+      const SizedBox(height: 12),
+      if (loadingLaundries) const LinearProgressIndicator(),
+      if (laundrySearchError != null) ...[
+        Text(laundrySearchError!),
+        TextButton(
+          onPressed: loadLaundryPage,
+          child: const Text('Retry laundry search'),
+        ),
+      ],
+      if (!loadingLaundries &&
+          laundrySearchError == null &&
+          discoveryShops.isEmpty)
+        const Text('No matching laundries.'),
+      if (!loadingLaundries && laundrySearchError == null)
+        for (final shop in discoveryShops)
+          panel(shop['name'], [
             Text(
-              '${(shop['rating'] as num).toStringAsFixed(1)} / 5 · ${shop['reviewCount']} ratings',
+              [shop['address'], shop['district']]
+                  .whereType<String>()
+                  .where((part) => part.isNotEmpty)
+                  .join(' · '),
             ),
-          Text('${shop['turnaround']} turnaround'),
-          const SizedBox(height: 10),
-          FilledButton(
-            onPressed: () => setState(() => selectedShop = shop['id']),
-            child: const Text('View storefront'),
-          ),
-        ]),
-    OutlinedButton(
-      onPressed: () async {
-        final address = await ask('Save an address', 'Street address');
-        if (address != null) await act('saveAddress', {'address': address});
-      },
-      child: const Text('Save an address'),
-    ),
-  ];
+            if (shop['rating'] != null)
+              Text(
+                '${(shop['rating'] as num).toStringAsFixed(1)} / 5 · ${shop['reviewCount']} ratings',
+              ),
+            Text('${shop['turnaround']} turnaround'),
+            const SizedBox(height: 10),
+            FilledButton(
+              onPressed: () => setState(() => selectedShop = shop['id']),
+              child: const Text('View storefront'),
+            ),
+          ]),
+      if (usePaginatedDiscovery &&
+          laundryPage != null &&
+          !loadingLaundries &&
+          laundrySearchError == null)
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            TextButton(
+              onPressed: (laundryPage!['page'] as int) > 0
+                  ? () =>
+                        loadLaundryPage(page: (laundryPage!['page'] as int) - 1)
+                  : null,
+              child: const Text('Previous'),
+            ),
+            Text('Page ${(laundryPage!['page'] as int) + 1}'),
+            TextButton(
+              onPressed: laundryPage!['hasNext'] == true
+                  ? () =>
+                        loadLaundryPage(page: (laundryPage!['page'] as int) + 1)
+                  : null,
+              child: const Text('Next'),
+            ),
+          ],
+        ),
+      OutlinedButton(
+        onPressed: () async {
+          final address = await ask('Save an address', 'Street address');
+          if (address != null) await act('saveAddress', {'address': address});
+        },
+        child: const Text('Save an address'),
+      ),
+    ];
+  }
 
   bool isActiveOrder(Json order) => ![
     'completed',
@@ -961,10 +1152,15 @@ class _WorkspaceState extends State<Workspace> {
   }
 
   List<Widget> storefront() {
-    final shop = rows(
-      workspace,
-      'shops',
-    ).where((item) => item['id'] == selectedShop).firstOrNull;
+    final shop =
+        rows(
+          workspace,
+          'shops',
+        ).where((item) => item['id'] == selectedShop).firstOrNull ??
+        rows(
+          laundryPage ?? {},
+          'laundries',
+        ).where((item) => item['id'] == selectedShop).firstOrNull;
     if (shop == null) {
       return [
         panel('Laundry unavailable', [
@@ -1461,7 +1657,9 @@ class _WorkspaceState extends State<Workspace> {
         .toSet()
         .toList();
     final savedArea = rider['serviceArea'] as String?;
-    final area = areas.contains(savedArea)
+    final serviceState = rider['serviceState'] as String?;
+    final fixedServiceArea = (serviceState ?? '').isNotEmpty;
+    final area = fixedServiceArea || areas.contains(savedArea)
         ? savedArea
         : areas.length == 1
         ? areas.single
@@ -1478,7 +1676,7 @@ class _WorkspaceState extends State<Workspace> {
       WorkspaceBanner(
         title: 'Rider dashboard',
         subtitle: rider['available'] == true
-            ? 'Online · ${savedArea ?? 'All eligible service areas'}'
+            ? 'Online · ${fixedServiceArea ? '$savedArea, $serviceState' : savedArea ?? 'All eligible service areas'}'
             : 'Offline · Go online to see eligible jobs.',
         icon: Icons.pedal_bike_outlined,
       ),
@@ -1538,7 +1736,13 @@ class _WorkspaceState extends State<Workspace> {
                 if (area != null) 'serviceArea': area,
               }),
       ),
-      if (areas.isNotEmpty && allowed)
+      if (fixedServiceArea && allowed)
+        ListTile(
+          leading: const Icon(Icons.location_on_outlined),
+          title: const Text('Registered service area'),
+          subtitle: Text('$savedArea, $serviceState'),
+        ),
+      if (!fixedServiceArea && areas.isNotEmpty && allowed)
         ListTile(
           title: const Text('Service area'),
           trailing: DropdownButton<String>(
@@ -2075,6 +2279,12 @@ class _WorkspaceState extends State<Workspace> {
             query = '';
             serviceFilter = null;
             allShopLocations = false;
+            usePaginatedDiscovery = false;
+            laundryPage = null;
+            laundrySearchError = null;
+            loadingLaundries = false;
+            laundrySearchTimer?.cancel();
+            laundrySearchRevision++;
             selectedShop = selectedOrder = selectedJob = null;
             orderFinish = false;
             riderQueue = 'Open jobs';
@@ -2155,16 +2365,54 @@ class _WorkspaceState extends State<Workspace> {
       'password': password.text,
       if (registering) ...{
         'email': identifier.text.trim(),
-        if (signupUsername.text.trim().isNotEmpty)
-          'username': signupUsername.text.trim(),
-        'name': displayName.text.trim(),
         'role': widget.accountType.role,
+        'firstName': firstName.text.trim(),
+        'lastName': lastName.text.trim(),
+        'phone': phone.text.trim(),
+        'confirmPassword': confirmPassword.text,
+        'location': {
+          'street': pickupStreet.text.trim(),
+          'unit': pickupUnit.text.trim(),
+          'city': pickupCity.text.trim(),
+          'state': pickupState.text.trim().toUpperCase(),
+          'zip': pickupZip.text.trim(),
+        },
       } else ...{
         'username': identifier.text.trim(),
         'expectedRole': widget.accountType.role,
       },
     });
   }
+
+  Widget signupField(
+    TextEditingController controller,
+    String label, {
+    String? autofill,
+    TextInputType? keyboard,
+    String? example,
+    String? Function(String)? check,
+    bool optional = false,
+    int maxLength = 80,
+  }) => Padding(
+    padding: const EdgeInsets.only(bottom: 10),
+    child: TextFormField(
+      controller: controller,
+      keyboardType: keyboard,
+      autofillHints: autofill == null ? null : [autofill],
+      textInputAction: TextInputAction.next,
+      maxLength: maxLength,
+      decoration: InputDecoration(
+        labelText: label,
+        hintText: example,
+        counterText: '',
+      ),
+      validator: (value) {
+        final text = value?.trim() ?? '';
+        if (text.isEmpty && !optional) return 'Required';
+        return check?.call(text);
+      },
+    ),
+  );
 
   Widget signIn() {
     final customer = widget.accountType == MobileAccount.customer;
@@ -2270,19 +2518,16 @@ class _WorkspaceState extends State<Workspace> {
                                   ),
                                   const SizedBox(height: 22),
                                   if (registering) ...[
-                                    TextFormField(
-                                      controller: displayName,
-                                      autofillHints: const [AutofillHints.name],
-                                      textInputAction: TextInputAction.next,
-                                      decoration: const InputDecoration(
-                                        labelText: 'Display name',
-                                      ),
-                                      validator: (value) =>
-                                          (value ?? '').trim().isEmpty
-                                          ? 'Enter a display name'
-                                          : null,
+                                    signupField(
+                                      firstName,
+                                      'First name',
+                                      autofill: AutofillHints.givenName,
                                     ),
-                                    const SizedBox(height: 10),
+                                    signupField(
+                                      lastName,
+                                      'Last name',
+                                      autofill: AutofillHints.familyName,
+                                    ),
                                   ],
                                   TextFormField(
                                     controller: identifier,
@@ -2313,17 +2558,96 @@ class _WorkspaceState extends State<Workspace> {
                                   ),
                                   const SizedBox(height: 10),
                                   if (registering) ...[
-                                    TextFormField(
-                                      controller: signupUsername,
-                                      autofillHints: const [
-                                        AutofillHints.newUsername,
-                                      ],
-                                      textInputAction: TextInputAction.next,
-                                      decoration: const InputDecoration(
-                                        labelText: 'Username (optional)',
+                                    signupField(
+                                      phone,
+                                      'Phone number',
+                                      autofill: AutofillHints.telephoneNumber,
+                                      keyboard: TextInputType.phone,
+                                      maxLength: 40,
+                                      check: (value) =>
+                                          RegExp(r'^\+?[0-9]{7,15}$').hasMatch(
+                                            value.replaceAll(
+                                              RegExp(r'[ ().-]'),
+                                              '',
+                                            ),
+                                          )
+                                          ? null
+                                          : 'Enter a valid phone number',
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      customer
+                                          ? 'Pickup address'
+                                          : 'Address and service area',
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w700,
                                       ),
                                     ),
-                                    const SizedBox(height: 10),
+                                    const SizedBox(height: 8),
+                                    signupField(
+                                      pickupStreet,
+                                      'Street address',
+                                      autofill:
+                                          AutofillHints.streetAddressLine1,
+                                      maxLength: 120,
+                                      check: (value) => value.length < 5
+                                          ? 'Enter the street and building number'
+                                          : null,
+                                    ),
+                                    signupField(
+                                      pickupUnit,
+                                      'Apartment or unit (optional)',
+                                      autofill:
+                                          AutofillHints.streetAddressLine2,
+                                      optional: true,
+                                      maxLength: 45,
+                                    ),
+                                    signupField(
+                                      pickupCity,
+                                      'City',
+                                      autofill: AutofillHints.addressCity,
+                                      maxLength: 90,
+                                    ),
+                                    Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Expanded(
+                                          child: signupField(
+                                            pickupState,
+                                            'State',
+                                            example: 'TX',
+                                            autofill:
+                                                AutofillHints.addressState,
+                                            maxLength: 2,
+                                            check: (value) =>
+                                                RegExp(r'^[a-zA-Z]{2}$')
+                                                    .hasMatch(value)
+                                                ? null
+                                                : 'Use two letters',
+                                          ),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: signupField(
+                                            pickupZip,
+                                            'ZIP code',
+                                            autofill: AutofillHints.postalCode,
+                                            keyboard:
+                                                const TextInputType.numberWithOptions(
+                                                  signed: true,
+                                                ),
+                                            maxLength: 10,
+                                            check: (value) =>
+                                                RegExp(
+                                                  r'^[0-9]{5}(-[0-9]{4})?$',
+                                                ).hasMatch(value)
+                                                ? null
+                                                : 'Enter a valid ZIP',
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ],
                                   TextFormField(
                                     controller: password,
@@ -2333,13 +2657,18 @@ class _WorkspaceState extends State<Workspace> {
                                           ? AutofillHints.newPassword
                                           : AutofillHints.password,
                                     ],
-                                    textInputAction: TextInputAction.done,
-                                    onFieldSubmitted: (_) => submitAuth(),
+                                    textInputAction: registering
+                                        ? TextInputAction.next
+                                        : TextInputAction.done,
+                                    onFieldSubmitted: registering
+                                        ? null
+                                        : (_) => submitAuth(),
                                     decoration: InputDecoration(
                                       labelText: 'Password',
                                       helperText: registering
-                                          ? 'At least 12 characters'
+                                          ? '12+ characters, a capital, lowercase, number and symbol'
                                           : null,
+                                      helperMaxLines: 2,
                                       suffixIcon: IconButton(
                                         tooltip: authPasswordVisible
                                             ? 'Hide password'
@@ -2360,9 +2689,40 @@ class _WorkspaceState extends State<Workspace> {
                                         return 'Enter your password';
                                       if (registering && value.length < 12)
                                         return 'Enter at least 12 characters';
+                                      if (registering &&
+                                          customer &&
+                                          ![
+                                            r'[A-Z]',
+                                            r'[a-z]',
+                                            r'[0-9]',
+                                            r'[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]',
+                                          ].every(
+                                            (pattern) =>
+                                                RegExp(pattern).hasMatch(value),
+                                          ))
+                                        return 'Use uppercase, lowercase, a number and a symbol';
                                       return null;
                                     },
                                   ),
+                                  if (registering) ...[
+                                    const SizedBox(height: 10),
+                                    TextFormField(
+                                      controller: confirmPassword,
+                                      obscureText: !authPasswordVisible,
+                                      autofillHints: const [
+                                        AutofillHints.newPassword,
+                                      ],
+                                      textInputAction: TextInputAction.done,
+                                      onFieldSubmitted: (_) => submitAuth(),
+                                      decoration: const InputDecoration(
+                                        labelText: 'Confirm password',
+                                      ),
+                                      validator: (value) =>
+                                          value != password.text
+                                          ? 'Passwords must match'
+                                          : null,
+                                    ),
+                                  ],
                                   if (passwordResetEnabled && !registering)
                                     Align(
                                       alignment: Alignment.centerRight,
@@ -2522,6 +2882,7 @@ class _WorkspaceState extends State<Workspace> {
       body: RefreshIndicator(
         onRefresh: () async {
           await perform(refresh);
+          if (tab == 0 && usePaginatedDiscovery) await loadLaundryPage();
         },
         child: Center(
           child: ConstrainedBox(
