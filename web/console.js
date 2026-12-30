@@ -2450,13 +2450,25 @@ if (savedToken && location.hash !== '#join') {
 }
 
 
+let workspacePollInFlight = false;
+let nextWorkspacePoll = 0;
+let workspacePollFailures = 0;
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) nextWorkspacePoll = 0;
+});
+
 setInterval(async () => {
-  if (!token || activeActions || document.hidden || prompt.open || !['Dashboard', 'Overview', 'Live journey', 'Orders', 'Dispatch', 'Support'].includes(tab)) return;
+  if (!token || activeActions || workspacePollInFlight || Date.now() < nextWorkspacePoll ||
+      document.hidden || prompt.open || !['Dashboard', 'Overview', 'Live journey', 'Orders', 'Dispatch', 'Support'].includes(tab)) return;
   if (document.activeElement?.matches('input, select, textarea')) return;
   const current = revision;
   const section = tab;
+  const live = ['Live journey', 'Dispatch', 'Orders'].includes(section);
+  workspacePollInFlight = true;
   try {
     const next = await api('workspace');
+    workspacePollFailures = 0;
     if (current !== revision || tab !== section || prompt.open) return;
     for (const status of content.querySelectorAll('[data-rider-location-at]')) {
       const updated = trackingLocationText(status.dataset.riderLocationAt);
@@ -2473,6 +2485,12 @@ setInterval(async () => {
       if (expanded.has(card.dataset.orderId)) card.querySelector('details').open = true;
     }
   } catch (error) {
+    workspacePollFailures = Math.min(workspacePollFailures + 1, 4);
     if (current === revision && error.status === 401) workspaceError(error);
+  } finally {
+    workspacePollInFlight = false;
+    nextWorkspacePoll = Date.now() + (workspacePollFailures
+      ? Math.min(120000, 8000 * 2 ** workspacePollFailures)
+      : live ? 12000 : 45000);
   }
 }, 4000);

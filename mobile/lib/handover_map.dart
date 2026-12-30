@@ -59,7 +59,13 @@ class HandoverMap extends StatelessWidget {
             ),
           ],
         ),
-        child: Icon(icon, color: const Color(0xff172b4d), size: 22),
+        child: Icon(
+          icon,
+          color: color.computeLuminance() > .45
+              ? const Color(0xff172b4d)
+              : Colors.white,
+          size: 22,
+        ),
       ),
     ),
   );
@@ -120,11 +126,16 @@ class HandoverMap extends StatelessWidget {
                   _pin(
                     stop!,
                     Icons.location_on,
-                    butter,
+                    const Color(0xff00685f),
                     stopLabel ?? 'Next stop',
                   ),
                 if (rider != null)
-                  _pin(rider!, Icons.pedal_bike, Colors.white, 'Rider'),
+                  _pin(
+                    rider!,
+                    Icons.pedal_bike,
+                    const Color(0xff193557),
+                    'Rider',
+                  ),
               ],
             ),
             SimpleAttributionWidget(
@@ -141,4 +152,50 @@ class HandoverMap extends StatelessWidget {
       ),
     );
   }
+}
+
+class TrackingViewport extends StatefulWidget {
+  const TrackingViewport({
+    super.key,
+    required this.stop,
+    required this.stopLabel,
+    required this.rider,
+  });
+
+  final LatLng? stop;
+  final String stopLabel;
+  final LatLng? rider;
+
+  @override
+  State<TrackingViewport> createState() => _TrackingViewportState();
+}
+
+class _TrackingViewportState extends State<TrackingViewport> {
+  int cameraRevision = 0;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      HandoverMap(
+        key: ValueKey(cameraRevision),
+        stop: widget.stop,
+        stopLabel: widget.stopLabel,
+        rider: widget.rider,
+      ),
+      Positioned(
+        top: 12,
+        right: 12,
+        child: IconButton.filled(
+          tooltip: 'Recenter map',
+          style: IconButton.styleFrom(
+            backgroundColor: Colors.white,
+            foregroundColor: const Color(0xff14243a),
+          ),
+          icon: const Icon(Icons.my_location),
+          onPressed: () => setState(() => cameraRevision++),
+        ),
+      ),
+    ],
+  );
 }

@@ -36,7 +36,15 @@ class FrontendHandler(SimpleHTTPRequestHandler):
     def serve_page(self, serve):
         path = urlsplit(self.path).path.rstrip("/")
         self.path = self.pages.get(path, self.path)
+        # Always serve the current local build after a design change.
+        if "If-Modified-Since" in self.headers:
+            del self.headers["If-Modified-Since"]
         serve()
+
+    def end_headers(self):
+        if not urlsplit(self.path).path.startswith("/api/v1/"):
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
 
     def do_POST(self):
         if urlsplit(self.path).path.startswith("/api/v1/"):
@@ -47,7 +55,7 @@ class FrontendHandler(SimpleHTTPRequestHandler):
     def proxy_api(self):
         headers = {
             name: self.headers[name]
-            for name in ("Authorization", "Content-Type", "Accept")
+            for name in ("Authorization", "Content-Type", "Accept", "If-None-Match")
             if name in self.headers
         }
         length = int(self.headers.get("Content-Length", "0"))
@@ -58,7 +66,7 @@ class FrontendHandler(SimpleHTTPRequestHandler):
             response = backend.getresponse()
             payload = response.read()
             self.send_response(response.status)
-            for name in ("Content-Type", "Content-Disposition", "Cache-Control"):
+            for name in ("Content-Type", "Content-Disposition", "Cache-Control", "ETag"):
                 if response.getheader(name):
                     self.send_header(name, response.getheader(name))
             self.send_header("Content-Length", str(len(payload)))

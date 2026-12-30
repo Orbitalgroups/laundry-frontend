@@ -120,6 +120,16 @@ class Workspace extends StatefulWidget {
   State<Workspace> createState() => _WorkspaceState();
 }
 
+class ApiRequestException implements Exception {
+  const ApiRequestException(this.status, this.message);
+
+  final int status;
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class _WorkspaceState extends State<Workspace> {
   static const endpoint = String.fromEnvironment(
     'API_URL',
@@ -128,6 +138,11 @@ class _WorkspaceState extends State<Workspace> {
   late final client = widget.client ?? http.Client();
   final random = Random.secure();
   Timer? timer;
+  bool foreground = true;
+  bool pollInFlight = false;
+  int pollFailures = 0;
+  String? cachedOrderTag;
+  String? cachedOrderId;
   Timer? trackingTimer;
   late final AppLifecycleListener lifecycle;
   String? trackedJob;
@@ -152,6 +167,7 @@ class _WorkspaceState extends State<Workspace> {
   bool routeEstimatesEnabled = false;
   final routeEstimates = <String, Json>{};
   bool registering = false;
+  bool authPasswordVisible = false;
   final identifier = TextEditingController();
   final signupUsername = TextEditingController();
   final password = TextEditingController();
@@ -160,11 +176,17 @@ class _WorkspaceState extends State<Workspace> {
 
   String get role => (workspace['profile'] as Json?)?['role'] ?? '';
 
-  Future<Json> request(String path, [Json? body]) async {
+  Future<Json> request(
+    String path, [
+    Json? body,
+    String? etag,
+    ValueChanged<String?>? receiveEtag,
+  ]) async {
     final uri = Uri.base.resolve('$endpoint/$path');
     final headers = {
       if (token != null) 'Authorization': 'Bearer $token',
       if (body != null) 'Content-Type': 'application/json',
+      if (etag != null) 'If-None-Match': etag,
     };
     final http.Response response;
     try {
@@ -182,11 +204,16 @@ class _WorkspaceState extends State<Workspace> {
         'The Laundora server took too long to respond. Try again.',
       );
     }
+    if (response.statusCode == 304) return {};
     if (response.statusCode == 204) return {};
     final result = jsonDecode(utf8.decode(response.bodyBytes)) as Json;
     if (response.statusCode >= 400) {
-      throw Exception(result['error'] ?? 'Request failed');
+      throw ApiRequestException(
+        response.statusCode,
+        result['error'] as String? ?? 'Request failed',
+      );
     }
+    receiveEtag?.call(response.headers['etag']);
     return result;
   }
 
@@ -213,6 +240,7 @@ class _WorkspaceState extends State<Workspace> {
     final next = await request('workspace');
     if (mounted && currentToken == token && currentRevision == revision) {
       setState(() {
+        cachedOrderTag = cachedOrderId = null;
         workspace = next;
         lastSync = DateTime.now();
         connectionDelayed = false;
@@ -221,13 +249,116 @@ class _WorkspaceState extends State<Workspace> {
     }
   }
 
+  String? get focusedOrderId {
+    if (role == 'customer')
+      return tab == 1 && !orderFinish ? selectedOrder : null;
+    if (role != 'rider' || tab != 0 || selectedJob == null) return null;
+    return rows(workspace, 'orders')
+            .where(
+              (order) => rows(order, 'jobs').any(
+                (job) =>
+                    job['id'] == selectedJob && job['trackingStop'] != null,
+              ),
+            )
+            .firstOrNull?['id']
+        as String?;
+  }
+
+  void schedulePoll({bool immediate = false}) {
+    timer?.cancel();
+    if (!mounted || !foreground || token == null || pollInFlight) return;
+    final interval = pollFailures > 0
+        ? Duration(seconds: min(120, 8 * (1 << pollFailures)))
+        : focusedOrderId != null
+        ? const Duration(seconds: 5)
+        : role == 'rider' && tab == 0
+        ? const Duration(seconds: 15)
+        : const Duration(seconds: 60);
+    timer = Timer(immediate ? Duration.zero : interval, pollWorkspace);
+  }
+
+  Future<void> pollWorkspace() async {
+    if (busy || pollInFlight || !foreground || token == null) {
+      schedulePoll();
+      return;
+    }
+    pollInFlight = true;
+    final orderId = focusedOrderId;
+    final currentToken = token;
+    final currentRevision = revision;
+    try {
+      if (orderId == null) {
+        await refresh();
+      } else {
+        String? nextTag;
+        final Json order;
+        try {
+          order = await request(
+            'orders/${Uri.encodeComponent(orderId)}/tracking',
+            null,
+            cachedOrderId == orderId ? cachedOrderTag : null,
+            (tag) => nextTag = tag,
+          );
+        } on ApiRequestException catch (error) {
+          if (error.status != 404) rethrow;
+          await refresh();
+          return;
+        }
+        if (mounted &&
+            foreground &&
+            token == currentToken &&
+            revision == currentRevision &&
+            focusedOrderId == orderId) {
+          setState(() {
+            if (order.isNotEmpty) {
+              workspace = {
+                ...workspace,
+                'orders': [
+                  for (final item in rows(workspace, 'orders'))
+                    item['id'] == orderId ? order : item,
+                ],
+              };
+              cachedOrderId = orderId;
+              cachedOrderTag = nextTag;
+            }
+            lastSync = DateTime.now();
+            connectionDelayed = false;
+          });
+          final sharing = trackedJob;
+          if (sharing != null && !hasActiveJob(sharing)) stopTracking();
+        }
+      }
+      pollFailures = 0;
+    } catch (_) {
+      pollFailures = min(pollFailures + 1, 4);
+      if (mounted && token == currentToken)
+        setState(() => connectionDelayed = true);
+    } finally {
+      pollInFlight = false;
+      schedulePoll();
+    }
+  }
+
+  void pauseUpdates() {
+    foreground = false;
+    timer?.cancel();
+    stopTracking();
+  }
+
+  void resumeUpdates() {
+    foreground = true;
+    schedulePoll(immediate: true);
+  }
+
   @override
   void initState() {
     super.initState();
     registering = Uri.base.queryParameters['signup'] == '1';
     lifecycle = AppLifecycleListener(
-      onPause: stopTracking,
-      onHide: stopTracking,
+      onPause: pauseUpdates,
+      onHide: pauseUpdates,
+      onResume: resumeUpdates,
+      onShow: resumeUpdates,
     );
     loadConfiguration();
   }
@@ -287,15 +418,8 @@ class _WorkspaceState extends State<Workspace> {
         final job = active ?? open ?? jobs.lastOrNull;
         if (job != null) setState(() => selectedJob = job['id']);
       }
-      timer?.cancel();
-      timer = Timer.periodic(const Duration(seconds: 4), (_) async {
-        if (busy || token == null) return;
-        try {
-          await refresh();
-        } catch (_) {
-          if (mounted) setState(() => connectionDelayed = true);
-        }
-      });
+      pollFailures = 0;
+      schedulePoll();
     });
   }
 
@@ -303,7 +427,11 @@ class _WorkspaceState extends State<Workspace> {
     revision++;
     final next = await request('actions', {'action': action, ...data});
     if (mounted) {
-      setState(() => workspace = next);
+      setState(() {
+        workspace = next;
+        cachedOrderTag = cachedOrderId = null;
+      });
+      schedulePoll();
       if (trackedJob != null && !hasActiveJob(trackedJob!)) stopTracking();
     }
   });
@@ -338,10 +466,8 @@ class _WorkspaceState extends State<Workspace> {
     for (final order in rows(workspace, 'orders')) {
       if (rows(order, 'jobs').any((job) => job['id'] == jobId)) {
         unawaited(
-          request('actions', {
-            'action': 'stopLocation',
-            'id': order['id'],
-            'job': jobId,
+          request('orders/${order['id']}/jobs/$jobId/location', {
+            'stop': true,
           }).then<void>((_) {}, onError: (Object _) {}),
         );
         break;
@@ -374,10 +500,7 @@ class _WorkspaceState extends State<Workspace> {
         ),
       );
       if (mounted && trackedJob == job['id'] && hasActiveJob(job['id'])) {
-        await request('actions', {
-          'action': 'location',
-          'id': order['id'],
-          'job': job['id'],
+        await request('orders/${order['id']}/jobs/${job['id']}/location', {
           'lat': position.latitude,
           'lon': position.longitude,
           'accuracy': position.accuracy,
@@ -675,7 +798,14 @@ class _WorkspaceState extends State<Workspace> {
     return '${stale ? 'Last seen · location may be stale' : 'Location updated'} · ${localDate(at.toIso8601String())}';
   }
 
-  Widget trackingMap(Json order, Json job) {
+  Widget trackingMap(
+    Json order,
+    Json job, {
+    required String heading,
+    Widget? primary,
+    List<Widget> secondary = const [],
+    List<Widget> details = const [],
+  }) {
     final stop = locationFrom(job['trackingTarget']);
     final rider = locationFrom(job['location']);
     final stopLabel = job['trackingStop'] as String? ?? 'Next stop';
@@ -698,54 +828,119 @@ class _WorkspaceState extends State<Workspace> {
             ),
           )
         : null;
+    final address =
+        (role == 'rider'
+                ? job['destination']
+                : switch (stopLabel) {
+                    'Customer pickup' => order['address'],
+                    'Customer return' =>
+                      order['deliveryAddress'] ?? order['address'],
+                    'Laundry' => order['shopAddress'],
+                    _ => null,
+                  })
+            as String?;
+    final light = ThemeData(
+      colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xff00685f))
+          .copyWith(primary: const Color(0xff00685f)),
+      fontFamily: 'DM Sans',
+      package: 'orbitals_mobile',
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('Next stop · $stopLabel'),
-        Semantics(liveRegion: true, child: Text(locationStatus(job))),
         if (stop != null || rider != null)
           SizedBox(
-            height: 214,
-            child: HandoverMap(
+            height: 300,
+            child: TrackingViewport(
               key: ValueKey('${job['id']}:$stopLabel:${rider != null}'),
               stop: stop,
               stopLabel: stopLabel,
               rider: rider,
             ),
           ),
-        if (stop == null)
-          const Text(
-            'No destination pin saved. Use the written address for directions.',
+        Theme(
+          data: light,
+          child: Material(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(24),
+            clipBehavior: Clip.antiAlias,
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '${order['number']} · ${order['shopName']}',
+                    style: light.textTheme.labelLarge,
+                  ),
+                  const SizedBox(height: 5),
+                  Semantics(
+                    header: true,
+                    child: Text(heading, style: light.textTheme.headlineSmall),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Next stop · $stopLabel',
+                    style: light.textTheme.titleSmall,
+                  ),
+                  if (address != null && address.isNotEmpty) Text(address),
+                  const SizedBox(height: 6),
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      locationStatus(job),
+                      style: light.textTheme.bodySmall,
+                    ),
+                  ),
+                  if (stop == null) const Text('No destination pin saved.'),
+                  if (primary != null) ...[const SizedBox(height: 12), primary],
+                  ...secondary,
+                  if (stop != null && role == 'rider')
+                    TextButton(
+                      onPressed: () => openMap('/maps/dir/', {
+                        'destination': '${stop.latitude},${stop.longitude}',
+                      }),
+                      child: const Text(
+                        'Open road directions to the next stop',
+                      ),
+                    ),
+                  if (duration != null)
+                    Text(
+                      'Estimated travel time · ${(duration / 60).ceil()} min · Google Maps',
+                    ),
+                  if (routeEstimatesEnabled && fresh && stop != null)
+                    OutlinedButton(
+                      onPressed: busy
+                          ? null
+                          : () => perform(() async {
+                              final data = await request(
+                                'orders/${order['id']}/jobs/${job['id']}/route',
+                              );
+                              if (mounted)
+                                setState(
+                                  () => routeEstimates[job['id']] = {
+                                    ...data,
+                                    'stop': stopLabel,
+                                  },
+                                );
+                            }),
+                      child: const Text('Get road ETA'),
+                    ),
+                  if (details.isNotEmpty)
+                    ExpansionTile(
+                      tilePadding: EdgeInsets.zero,
+                      title: Text(
+                        role == 'rider'
+                            ? 'Job details and actions'
+                            : 'Tracking details',
+                      ),
+                      children: details,
+                    ),
+                ],
+              ),
+            ),
           ),
-        if (stop != null && role == 'rider')
-          TextButton(
-            onPressed: () => openMap('/maps/dir/', {
-              'destination': '${stop.latitude},${stop.longitude}',
-            }),
-            child: const Text('Open road directions to the next stop'),
-          ),
-        if (duration != null)
-          Text(
-            'Estimated travel time · ${(duration / 60).ceil()} min · Google Maps',
-          ),
-        if (routeEstimatesEnabled && fresh && stop != null)
-          OutlinedButton(
-            onPressed: busy
-                ? null
-                : () => perform(() async {
-                    final data = await request(
-                      'orders/${order['id']}/jobs/${job['id']}/route',
-                    );
-                    if (mounted)
-                      setState(
-                        () => routeEstimates[job['id']] = {
-                          ...data,
-                          'stop': stopLabel,
-                        },
-                      );
-                  }),
-            child: const Text('Get road ETA'),
-          ),
+        ),
       ],
     );
   }
@@ -985,11 +1180,36 @@ class _WorkspaceState extends State<Workspace> {
     ];
   }
 
-  void showOrder(String id) => setState(() {
-    selectedOrder = id;
-    orderFinish = false;
-    tab = 1;
-  });
+  void showOrder(String id) {
+    setState(() {
+      selectedOrder = id;
+      orderFinish = false;
+      tab = 1;
+    });
+    schedulePoll(immediate: true);
+  }
+
+  void showRiderJob(String id) {
+    setState(() => selectedJob = id);
+    schedulePoll(immediate: true);
+  }
+
+  List<Widget> customerHandoff(Json order) => [
+    if (order['status'] == 'accepted' && order['pickupOtp'] != null)
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.pin_outlined),
+        title: Text('Pickup PIN ${order['pickupOtp']}'),
+        subtitle: const Text('Share this code when the rider arrives.'),
+      ),
+    if (order['status'] == 'out for delivery' && order['otp'] != null)
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.pin_outlined),
+        title: Text('Delivery PIN ${order['otp']}'),
+        subtitle: const Text('Share this PIN when you receive your clothes.'),
+      ),
+  ];
 
   List<Widget> customerOrderDetail() {
     final order = rows(
@@ -1004,9 +1224,23 @@ class _WorkspaceState extends State<Workspace> {
       ];
     if (orderFinish) return customerFinish(order);
     final activeJob = trackingJob(order);
+    final handoff = customerHandoff(order);
     return [
       if (activeJob != null)
-        panel('Live rider tracking', [trackingMap(order, activeJob)]),
+        trackingMap(
+          order,
+          activeJob,
+          heading: switch (activeJob['trackingStop']) {
+            'Customer pickup' => 'Rider on the way to pick up',
+            'Customer return' => 'Laundry on the way back',
+            'Laundry' when activeJob['leg'] == 'pickup' =>
+              'On the way to the laundry',
+            'Laundry' => 'Rider collecting from the laundry',
+            _ => 'Live rider tracking',
+          },
+          primary: handoff.firstOrNull,
+        ),
+      if (activeJob != null) const SizedBox(height: 12),
       panel('${order['number']} · ${order['shopName']}', [
         Text('${order['status']} · ${money(order['total'])}'),
         Text('Pickup ${localDate(order['pickupAt'])}'),
@@ -1022,20 +1256,7 @@ class _WorkspaceState extends State<Workspace> {
         Text('Pickup address · ${order['address']}'),
         if (order['deliveryAddress'] != null)
           Text('Return address · ${order['deliveryAddress']}'),
-        if (order['status'] == 'accepted' && order['pickupOtp'] != null)
-          ListTile(
-            leading: const Icon(Icons.pin_outlined),
-            title: Text('Pickup PIN ${order['pickupOtp']}'),
-            subtitle: const Text('Share this code when the rider arrives.'),
-          ),
-        if (order['status'] == 'out for delivery' && order['otp'] != null)
-          ListTile(
-            leading: const Icon(Icons.pin_outlined),
-            title: Text('Delivery PIN ${order['otp']}'),
-            subtitle: const Text(
-              'Share this PIN when you receive your clothes.',
-            ),
-          ),
+        if (activeJob == null) ...customerHandoff(order),
         if (activeJob == null) orderMap(order),
         for (final job in rows(order, 'jobs'))
           if (job['location'] != null &&
@@ -1049,7 +1270,7 @@ class _WorkspaceState extends State<Workspace> {
               ),
             ),
         ExpansionTile(
-          initiallyExpanded: true,
+          initiallyExpanded: activeJob == null,
           title: const Text('Order timeline'),
           children: [
             for (final event in rows(order, 'history'))
@@ -1300,7 +1521,7 @@ class _WorkspaceState extends State<Workspace> {
               ),
               subtitle: Text(riderNextAction(job)),
               trailing: const Icon(Icons.chevron_right),
-              onTap: () => setState(() => selectedJob = job['id']),
+              onTap: () => showRiderJob(job['id'] as String),
             ),
         ]),
       SwitchListTile(
@@ -1376,7 +1597,7 @@ class _WorkspaceState extends State<Workspace> {
             ),
             subtitle: Text("${order['shopName']} · ${riderNextAction(job)}"),
             trailing: const Icon(Icons.chevron_right),
-            onTap: () => setState(() => selectedJob = job['id']),
+            onTap: () => showRiderJob(job['id'] as String),
           ),
       ]),
     ];
@@ -1446,6 +1667,38 @@ class _WorkspaceState extends State<Workspace> {
           'in transit' => 'Return delivery',
           _ => 'Leg completed',
         };
+        final actions = jobButtons(order, job);
+        if (job['trackingStop'] != null) {
+          final primary = actions.whereType<FilledButton>().firstOrNull;
+          return [
+            trackingMap(
+              order,
+              job,
+              heading: title,
+              primary: primary == null
+                  ? null
+                  : SizedBox(height: 48, child: primary),
+              secondary: [
+                if (status == 'assigned') deadlineNotice(job),
+                shareLocationButton(order, job),
+              ],
+              details: [
+                if (pickup)
+                  Text('Scheduled pickup · ${localDate(order['pickupAt'])}'),
+                if ((order['shopAddress'] as String?)?.isNotEmpty == true)
+                  Text('Laundry · ${order['shopAddress']}'),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final action in actions)
+                      if (action != primary) action,
+                  ],
+                ),
+              ],
+            ),
+          ];
+        }
         return [
           WorkspaceBanner(
             title: title,
@@ -1467,9 +1720,8 @@ class _WorkspaceState extends State<Workspace> {
               Text('Destination · ${job['destination']}'),
             if ((order['shopAddress'] as String?)?.isNotEmpty == true)
               Text('Laundry · ${order['shopAddress']}'),
-            if (job['trackingStop'] != null) trackingMap(order, job),
             const SizedBox(height: 12),
-            Wrap(spacing: 8, runSpacing: 8, children: jobButtons(order, job)),
+            Wrap(spacing: 8, runSpacing: 8, children: actions),
           ]),
         ];
       }
@@ -1503,6 +1755,17 @@ class _WorkspaceState extends State<Workspace> {
       subtitle: Text(left),
     );
   }
+
+  Widget shareLocationButton(Json order, Json job) => OutlinedButton(
+    onPressed: busy
+        ? null
+        : trackedJob == job['id']
+        ? stopTracking
+        : () => startTracking(order, job),
+    child: Text(
+      trackedJob == job['id'] ? 'Stop location sharing' : 'Share live location',
+    ),
+  );
 
   List<Widget> jobButtons(Json order, Json job) {
     final data = {'id': order['id'], 'job': job['id']};
@@ -1620,18 +1883,6 @@ class _WorkspaceState extends State<Workspace> {
           child: const Text('Report a problem'),
         ),
       if (['assigned', 'to laundry', 'in transit'].contains(job['status'])) ...[
-        OutlinedButton(
-          onPressed: busy
-              ? null
-              : trackedJob == job['id']
-              ? stopTracking
-              : () => startTracking(order, job),
-          child: Text(
-            trackedJob == job['id']
-                ? 'Stop location sharing'
-                : 'Share live location',
-          ),
-        ),
         if (job['destination'] != null &&
             (job['leg'] == 'pickup' && job['status'] == 'assigned' ||
                 job['status'] == 'in transit'))
@@ -1829,6 +2080,7 @@ class _WorkspaceState extends State<Workspace> {
             riderQueue = 'Open jobs';
             lastSync = null;
             routeEstimates.clear();
+            cachedOrderTag = cachedOrderId = null;
             connectionDelayed = false;
           });
         }
@@ -1897,154 +2149,332 @@ class _WorkspaceState extends State<Workspace> {
     }
   }
 
-  Widget signIn() => Scaffold(
-    appBar: AppBar(
-      backgroundColor: widget.accountType == MobileAccount.customer
-          ? paleBlue
-          : null,
-      title: widget.accountType == MobileAccount.customer
-          ? const CustomerBrand()
-          : Text(widget.accountType.title),
-    ),
-    body: Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 480),
-        child: ListView(
-          padding: const EdgeInsets.all(24),
-          shrinkWrap: true,
-          children: [
-            LaundoraPhoto(
-              asset: widget.accountType == MobileAccount.customer
-                  ? 'care.jpg'
-                  : 'stack.jpg',
-              title: registering ? 'Create an account' : 'Welcome back',
-              subtitle: widget.accountType == MobileAccount.customer
-                  ? 'Book laundry pickup and delivery'
-                  : 'Manage your laundry pickup and delivery jobs',
+  void submitAuth() {
+    if (busy || authForm.currentState?.validate() != true) return;
+    login(registering ? 'auth/register' : 'auth/login', {
+      'password': password.text,
+      if (registering) ...{
+        'email': identifier.text.trim(),
+        if (signupUsername.text.trim().isNotEmpty)
+          'username': signupUsername.text.trim(),
+        'name': displayName.text.trim(),
+        'role': widget.accountType.role,
+      } else ...{
+        'username': identifier.text.trim(),
+        'expectedRole': widget.accountType.role,
+      },
+    });
+  }
+
+  Widget signIn() {
+    final customer = widget.accountType == MobileAccount.customer;
+    final heading = registering
+        ? 'Create your account'
+        : customer
+        ? 'Welcome back'
+        : 'Rider sign-in';
+    final subtitle = registering
+        ? (customer
+              ? 'Book laundry pickup and delivery.'
+              : 'Get started with laundry pickup and delivery jobs.')
+        : (customer
+              ? 'Sign in to book and track your laundry.'
+              : 'Sign in to manage your jobs and deliveries.');
+    const fieldBorder = OutlineInputBorder(
+      borderRadius: BorderRadius.all(Radius.circular(13)),
+      borderSide: BorderSide(color: Color(0xffd8e5e8)),
+    );
+    final authTheme = ThemeData(
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: const Color(0xff007268),
+        brightness: Brightness.light,
+      ).copyWith(primary: const Color(0xff00685f)),
+      fontFamily: 'DM Sans',
+      package: 'orbitals_mobile',
+      inputDecorationTheme: const InputDecorationTheme(
+        filled: true,
+        fillColor: Color(0xfff4f8f9),
+        contentPadding: EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        border: fieldBorder,
+        enabledBorder: fieldBorder,
+      ),
+    );
+    return Scaffold(
+      backgroundColor: paper,
+      body: SafeArea(
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 490),
+            child: ListView(
+              shrinkWrap: true,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(28),
+                  child: Theme(
+                    data: authTheme,
+                    child: Stack(
+                      children: [
+                        Positioned(
+                          top: 0,
+                          left: 0,
+                          right: 0,
+                          height: 182,
+                          child: Image.asset(
+                            customer
+                                ? 'assets/laundora/stack.jpg'
+                                : 'assets/laundora/rider-auth.png',
+                            package: 'orbitals_mobile',
+                            fit: BoxFit.cover,
+                            alignment: Alignment.center,
+                            excludeFromSemantics: true,
+                          ),
+                        ),
+                        Container(
+                          margin: const EdgeInsets.only(top: 158),
+                          padding: const EdgeInsets.fromLTRB(24, 42, 24, 18),
+                          decoration: const BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.vertical(
+                              top: Radius.circular(26),
+                            ),
+                          ),
+                          child: AutofillGroup(
+                            child: Form(
+                              key: authForm,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Semantics(
+                                    header: true,
+                                    child: Text(
+                                      heading,
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        fontSize: 28,
+                                        height: 1.12,
+                                        fontWeight: FontWeight.w800,
+                                        color: Color(0xff14243a),
+                                        letterSpacing: -.7,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 7),
+                                  Text(
+                                    subtitle,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: Color(0xff4e6274),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 22),
+                                  if (registering) ...[
+                                    TextFormField(
+                                      controller: displayName,
+                                      autofillHints: const [AutofillHints.name],
+                                      textInputAction: TextInputAction.next,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Display name',
+                                      ),
+                                      validator: (value) =>
+                                          (value ?? '').trim().isEmpty
+                                          ? 'Enter a display name'
+                                          : null,
+                                    ),
+                                    const SizedBox(height: 10),
+                                  ],
+                                  TextFormField(
+                                    controller: identifier,
+                                    keyboardType: registering
+                                        ? TextInputType.emailAddress
+                                        : TextInputType.text,
+                                    textInputAction: TextInputAction.next,
+                                    autofillHints: [
+                                      registering
+                                          ? AutofillHints.email
+                                          : AutofillHints.username,
+                                    ],
+                                    decoration: InputDecoration(
+                                      labelText: registering
+                                          ? 'Email'
+                                          : 'Email or username',
+                                    ),
+                                    validator: (value) {
+                                      final input = value?.trim() ?? '';
+                                      if (registering)
+                                        return input.contains('@')
+                                            ? null
+                                            : 'Enter an email address';
+                                      return input.isEmpty
+                                          ? 'Enter your email or username'
+                                          : null;
+                                    },
+                                  ),
+                                  const SizedBox(height: 10),
+                                  if (registering) ...[
+                                    TextFormField(
+                                      controller: signupUsername,
+                                      autofillHints: const [
+                                        AutofillHints.newUsername,
+                                      ],
+                                      textInputAction: TextInputAction.next,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Username (optional)',
+                                      ),
+                                    ),
+                                    const SizedBox(height: 10),
+                                  ],
+                                  TextFormField(
+                                    controller: password,
+                                    obscureText: !authPasswordVisible,
+                                    autofillHints: [
+                                      registering
+                                          ? AutofillHints.newPassword
+                                          : AutofillHints.password,
+                                    ],
+                                    textInputAction: TextInputAction.done,
+                                    onFieldSubmitted: (_) => submitAuth(),
+                                    decoration: InputDecoration(
+                                      labelText: 'Password',
+                                      helperText: registering
+                                          ? 'At least 12 characters'
+                                          : null,
+                                      suffixIcon: IconButton(
+                                        tooltip: authPasswordVisible
+                                            ? 'Hide password'
+                                            : 'Show password',
+                                        icon: Icon(
+                                          authPasswordVisible
+                                              ? Icons.visibility_off_outlined
+                                              : Icons.visibility_outlined,
+                                        ),
+                                        onPressed: () => setState(
+                                          () => authPasswordVisible =
+                                              !authPasswordVisible,
+                                        ),
+                                      ),
+                                    ),
+                                    validator: (value) {
+                                      if (value == null || value.isEmpty)
+                                        return 'Enter your password';
+                                      if (registering && value.length < 12)
+                                        return 'Enter at least 12 characters';
+                                      return null;
+                                    },
+                                  ),
+                                  if (passwordResetEnabled && !registering)
+                                    Align(
+                                      alignment: Alignment.centerRight,
+                                      child: TextButton(
+                                        onPressed: busy ? null : resetPassword,
+                                        child: const Text('Forgot password?'),
+                                      ),
+                                    )
+                                  else
+                                    const SizedBox(height: 16),
+                                  FilledButton(
+                                    style: FilledButton.styleFrom(
+                                      minimumSize: const Size.fromHeight(48),
+                                    ),
+                                    onPressed: busy ? null : submitAuth,
+                                    child: Text(
+                                      busy
+                                          ? 'Please wait…'
+                                          : registering
+                                          ? 'Create account'
+                                          : 'Sign in',
+                                    ),
+                                  ),
+                                  TextButton(
+                                    onPressed: busy
+                                        ? null
+                                        : () => setState(() {
+                                            registering = !registering;
+                                            authPasswordVisible = false;
+                                          }),
+                                    child: Text(
+                                      registering
+                                          ? 'Back to sign in'
+                                          : 'Create a ${widget.accountType.role} account',
+                                    ),
+                                  ),
+                                  if (demoEnabled)
+                                    OutlinedButton(
+                                      onPressed: busy
+                                          ? null
+                                          : () => login('demo-session', {
+                                              'account':
+                                                  widget.accountType.role,
+                                            }),
+                                      child: Text(
+                                        'Try ${widget.accountType.role} demo',
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        Positioned(
+                          top: 135,
+                          left: 0,
+                          right: 0,
+                          child: Center(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: const Color(0xff14243a),
+                                borderRadius: BorderRadius.circular(15),
+                                border: Border.all(
+                                  color: Colors.white,
+                                  width: 2,
+                                ),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 7,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(5),
+                                      child: Image.asset(
+                                        'assets/laundora/logo.png',
+                                        package: 'orbitals_mobile',
+                                        width: 27,
+                                        height: 30,
+                                        fit: BoxFit.contain,
+                                        excludeFromSemantics: true,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      widget.accountType.title,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
             ),
-            Form(
-              key: authForm,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const SizedBox(height: 12),
-                  if (registering) ...[
-                    const SizedBox(height: 8),
-                    TextFormField(
-                      controller: displayName,
-                      decoration: const InputDecoration(
-                        labelText: 'Display name',
-                      ),
-                      validator: (value) =>
-                          value == null || value.trim().isEmpty
-                          ? 'Enter a display name'
-                          : null,
-                    ),
-                  ],
-                  TextFormField(
-                    controller: identifier,
-                    keyboardType: registering
-                        ? TextInputType.emailAddress
-                        : TextInputType.text,
-                    autofillHints: [
-                      registering
-                          ? AutofillHints.email
-                          : AutofillHints.username,
-                    ],
-                    decoration: InputDecoration(
-                      labelText: registering ? 'Email' : 'Email or username',
-                    ),
-                    validator: (value) {
-                      final input = value?.trim() ?? '';
-                      if (registering)
-                        return input.contains('@')
-                            ? null
-                            : 'Enter an email address';
-                      return input.isEmpty
-                          ? 'Enter your email or username'
-                          : null;
-                    },
-                  ),
-                  if (registering)
-                    TextFormField(
-                      controller: signupUsername,
-                      autofillHints: const [AutofillHints.username],
-                      decoration: const InputDecoration(
-                        labelText: 'Username (optional)',
-                      ),
-                    ),
-                  TextFormField(
-                    controller: password,
-                    obscureText: true,
-                    decoration: const InputDecoration(labelText: 'Password'),
-                    validator: (value) {
-                      if (value == null || value.isEmpty)
-                        return 'Enter your password';
-                      if (registering && value.length < 12)
-                        return 'Enter at least 12 characters';
-                      return null;
-                    },
-                  ),
-                  const SizedBox(height: 16),
-                  FilledButton(
-                    onPressed: busy
-                        ? null
-                        : () {
-                            if (authForm.currentState?.validate() != true)
-                              return;
-                            login(
-                              registering ? 'auth/register' : 'auth/login',
-                              {
-                                'password': password.text,
-                                if (registering) ...{
-                                  'email': identifier.text.trim(),
-                                  if (signupUsername.text.trim().isNotEmpty)
-                                    'username': signupUsername.text.trim(),
-                                  'name': displayName.text.trim(),
-                                  'role': widget.accountType.role,
-                                } else ...{
-                                  'username': identifier.text.trim(),
-                                  'expectedRole': widget.accountType.role,
-                                },
-                              },
-                            );
-                          },
-                    child: Text(registering ? 'Create account' : 'Sign in'),
-                  ),
-                  TextButton(
-                    onPressed: busy
-                        ? null
-                        : () => setState(() => registering = !registering),
-                    child: Text(
-                      registering
-                          ? 'Back to sign in'
-                          : 'Create a ${widget.accountType.role} account',
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            if (passwordResetEnabled && !registering)
-              TextButton(
-                onPressed: busy ? null : resetPassword,
-                child: const Text('Forgot password?'),
-              ),
-            if (demoEnabled) ...[
-              const Divider(),
-              OutlinedButton(
-                onPressed: busy
-                    ? null
-                    : () => login('demo-session', {
-                        'account': widget.accountType.role,
-                      }),
-                child: Text('Try ${widget.accountType.role} demo'),
-              ),
-            ],
-          ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2121,11 +2551,14 @@ class _WorkspaceState extends State<Workspace> {
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: tab,
-        onDestinationSelected: (value) => setState(() {
-          tab = value;
-          selectedShop = selectedOrder = selectedJob = null;
-          orderFinish = false;
-        }),
+        onDestinationSelected: (value) {
+          setState(() {
+            tab = value;
+            selectedShop = selectedOrder = selectedJob = null;
+            orderFinish = false;
+          });
+          schedulePoll(immediate: true);
+        },
         destinations: [
           NavigationDestination(
             icon: Icon(customer ? Icons.storefront_outlined : Icons.pedal_bike),
